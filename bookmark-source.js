@@ -117,6 +117,8 @@
 
   // ---- Body: latest message only
   const copy = body.cloneNode(true);
+  const origImgs = [...body.querySelectorAll("img")];
+  const imgPairs = [...copy.querySelectorAll("img")].map((c, i) => [origImgs[i], c]);
   const marks = [];
   ["[id$='divRplyFwdMsg']", "[id$='appendonsend']", ".gmail_quote", ".x_gmail_quote", "[class$='gmail_quote']",
    ".OutlookMessageHeader", "blockquote", "div[style*='border-top:solid #E1E1E1']", "div[style*='border-top: solid #E1E1E1']",
@@ -157,24 +159,56 @@
     "<b>Cc:</b> " + esc(list(buckets.cc)) + "<br>" +
     "<b>Subject:</b> " + esc(subject) + "<br></div>" +
     '<hr style="border:none;border-top:1px solid #E0E0E0;margin-bottom:16px;">';
-  const html = headerHtml + copy.innerHTML;
   const text = "From: " + from + "\nSent: " + sent + "\nTo: " + list(buckets.to) + "\nCc: " + list(buckets.cc) +
     "\nSubject: " + subject + "\n\n" + bodyText;
 
-  // ---- Copy
-  let ok = false;
-  const onCopy = (e) => { e.clipboardData.setData("text/html", html); e.clipboardData.setData("text/plain", text); e.preventDefault(); ok = true; };
-  document.addEventListener("copy", onCopy, true);
-  try { document.execCommand("copy"); } catch (e) {}
-  document.removeEventListener("copy", onCopy, true);
-  if (ok) return toast("Email copied ✓", true);
+  // ---- Images: embed each one so it still shows after pasting (Outlook's image links only work inside Outlook)
+  const readAsDataUrl = (blob) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
+  const embed = async ([orig, clone]) => {
+    if (!orig || !copy.contains(clone)) return;
+    const src = orig.currentSrc || orig.src || "";
+    if (!src || src.startsWith("data:")) return;
+    if (!clone.getAttribute("width") && orig.width) clone.setAttribute("width", orig.width);
+    if (!clone.getAttribute("height") && orig.height) clone.setAttribute("height", orig.height);
+    clone.removeAttribute("srcset");
+    try {
+      const r = await fetch(src, { credentials: "include" });
+      if (!r.ok) throw 0;
+      const blob = await r.blob();
+      if (!blob.type.startsWith("image/") || blob.size > 8e6) throw 0;
+      clone.src = await readAsDataUrl(blob);
+      return;
+    } catch (e) {}
+    try {
+      const c = document.createElement("canvas");
+      c.width = orig.naturalWidth; c.height = orig.naturalHeight;
+      c.getContext("2d").drawImage(orig, 0, 0);
+      clone.src = c.toDataURL("image/png");
+      return;
+    } catch (e) {}
+    if (src.startsWith("blob:")) clone.remove(); // can't be shown anywhere else
+  };
 
-  if (navigator.clipboard && window.ClipboardItem) {
-    navigator.clipboard.write([new ClipboardItem({
-      "text/html": new Blob([html], { type: "text/html" }),
-      "text/plain": new Blob([text], { type: "text/plain" })
-    })]).then(() => toast("Email copied ✓", true), () => toast("Copy blocked — click the email, then try again", false));
-  } else {
-    toast("Copy failed", false);
-  }
+  const writeClipboard = (html) => {
+    let ok = false;
+    const onCopy = (e) => { e.clipboardData.setData("text/html", html); e.clipboardData.setData("text/plain", text); e.preventDefault(); ok = true; };
+    document.addEventListener("copy", onCopy, true);
+    try { document.execCommand("copy"); } catch (e) {}
+    document.removeEventListener("copy", onCopy, true);
+    if (ok) return toast("Email copied ✓", true);
+    if (navigator.clipboard && window.ClipboardItem) {
+      navigator.clipboard.write([new ClipboardItem({
+        "text/html": new Blob([html], { type: "text/html" }),
+        "text/plain": new Blob([text], { type: "text/plain" })
+      })]).then(() => toast("Email copied ✓", true), () => toast("Copy blocked — click the email, then try again", false));
+    } else {
+      toast("Copy failed", false);
+    }
+  };
+
+  const live = imgPairs.filter(([, c]) => copy.contains(c));
+  if (!live.length) return writeClipboard(headerHtml + copy.innerHTML);
+  const timeout = new Promise((r) => setTimeout(r, 3000)); // keep within the click's clipboard permission window
+  Promise.race([Promise.all(live.map((p) => embed(p).catch(() => {}))), timeout])
+    .then(() => writeClipboard(headerHtml + copy.innerHTML));
 })();
