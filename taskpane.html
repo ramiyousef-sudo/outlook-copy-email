@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copy Email</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  body { font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 14px; line-height: 1.5; margin: 0; padding: 14px; color: #242424; }
+  #copy-btn {
+    width: 100%; padding: 12px 16px; font-size: 15px; font-weight: 600; cursor: pointer;
+    background: #0f6cbd; color: #fff; border: none; border-radius: 4px;
+  }
+  #copy-btn:hover { background: #115ea3; }
+  #copy-btn:active { background: #0c3b5e; }
+  #copy-btn:disabled { background: #c7c7c7; cursor: default; }
+  #copy-btn.done { background: #107c10; }
+  #subject { margin: 10px 0 0; font-size: 12px; color: #616161; word-break: break-word; }
+  #tip { margin-top: 14px; font-size: 12px; color: #616161; }
+</style>
+</head>
+<body>
+  <button id="copy-btn" disabled>Loading…</button>
+  <p id="subject"></p>
+  <p id="tip">Tip: pin this pane (pin icon at the top) so it stays open as you move between emails.</p>
+
+<script>
+(() => {
+  const btn = document.getElementById("copy-btn");
+  const subjectEl = document.getElementById("subject");
+  const READY = "Copy Header & Body";
+
+  // Built ahead of time whenever the selected email changes, so a click copies instantly.
+  let payload = null;
+  let loadToken = 0;
+
+  const esc = (s) => String(s ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  const person = (p) => p ? `${esc(p.displayName)} &lt;${esc(p.emailAddress)}&gt;` : "";
+  const people = (list) => (list && list.length) ? list.map(person).join("; ") : "None";
+
+  const fmtDate = (d) => d.toLocaleString("en-US", {
+    weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit"
+  });
+
+  // Sent time from the message's own Date header when available; falls back to the mailbox time.
+  function getSentDate(item) {
+    return new Promise((resolve) => {
+      const fallback = item.dateTimeCreated instanceof Date ? item.dateTimeCreated : new Date(item.dateTimeCreated);
+      if (!Office.context.requirements.isSetSupported("Mailbox", "1.8") || !item.getAllInternetHeadersAsync) {
+        return resolve(fallback);
+      }
+      item.getAllInternetHeadersAsync((r) => {
+        if (r.status === Office.AsyncResultStatus.Succeeded) {
+          const m = /^Date:\s*(.+)$/im.exec(r.value || "");
+          const d = m ? new Date(m[1].trim()) : null;
+          if (d && !isNaN(d)) return resolve(d);
+        }
+        resolve(fallback);
+      });
+    });
+  }
+
+  function getBodyHtml(item) {
+    return new Promise((resolve, reject) => {
+      item.body.getAsync(Office.CoercionType.Html, (r) =>
+        r.status === Office.AsyncResultStatus.Succeeded ? resolve(r.value) : reject(r.error));
+    });
+  }
+
+  // Keep only the latest message: find the first reply/forward separator and drop it and everything after it.
+  function latestMessageOnly(rawHtml) {
+    const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+    const body = doc.body;
+
+    const candidates = [];
+    const selectors = [
+      "#divRplyFwdMsg", "[id$='divRplyFwdMsg']",          // Outlook (new/web)
+      "#appendonsend",                                    // Outlook marker before quoted text
+      ".gmail_quote", ".x_gmail_quote",                   // Gmail
+      ".OutlookMessageHeader", ".outlook_quote",
+      "blockquote[type='cite']", "blockquote",            // Apple Mail / generic
+      "div[style*='border-top:solid #E1E1E1']",           // Outlook desktop separator
+      "div[style*='border-top: solid #E1E1E1']",
+      "div[style*='border-top:solid #B5C4DF']",
+      "div[style*='border-top: solid #B5C4DF']"
+    ];
+    selectors.forEach((sel) => body.querySelectorAll(sel).forEach((el) => candidates.push(el)));
+
+    // Plain-text separators like "-----Original Message-----"
+    const walker = doc.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    let t;
+    while ((t = walker.nextNode())) {
+      if (/-{3,}\s*Original Message\s*-{3,}/i.test(t.nodeValue) && t.parentElement) {
+        candidates.push(t.parentElement);
+      }
+    }
+
+    if (candidates.length) {
+      // Earliest separator in document order
+      const first = candidates.reduce((a, b) =>
+        (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_PRECEDING) ? b : a);
+
+      // Remove everything after it, at every level up to <body>, then the separator itself
+      let node = first;
+      while (node && node !== body) {
+        while (node.nextSibling) node.nextSibling.remove();
+        node = node.parentNode;
+      }
+      first.remove();
+
+      // Drop the <hr> Outlook often places right before the separator
+      let last = body.lastElementChild;
+      while (last && last.tagName === "HR") { last.remove(); last = body.lastElementChild; }
+    }
+
+    const styles = Array.from(doc.querySelectorAll("style")).map((s) => s.outerHTML).join("");
+    return { html: styles + body.innerHTML, text: (body.innerText || body.textContent || "").trim() };
+  }
+
+  async function prepare() {
+    const token = ++loadToken;
+    payload = null;
+    const item = Office.context.mailbox.item;
+
+    if (!item) {
+      btn.disabled = true;
+      btn.textContent = "Select an email";
+      subjectEl.textContent = "";
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = "Loading…";
+    subjectEl.textContent = item.subject || "(no subject)";
+
+    try {
+      const [sent, rawHtml] = await Promise.all([getSentDate(item), getBodyHtml(item)]);
+      if (token !== loadToken) return; // user moved to another email meanwhile
+
+      const latest = latestMessageOnly(rawHtml);
+      const sentText = fmtDate(sent);
+
+      const headerHtml = `
+        <div style="font-family: Calibri, Arial, sans-serif; font-size: 11pt; color: #000000; margin-bottom: 16px; line-height: 1.4;">
+          <b>From:</b> ${person(item.from)}<br>
+          <b>Sent:</b> ${esc(sentText)}<br>
+          <b>To:</b> ${people(item.to)}<br>
+          <b>Cc:</b> ${people(item.cc)}<br>
+          <b>Subject:</b> ${esc(item.subject)}<br>
+        </div>
+        <hr style="border: none; border-top: 1px solid #E0E0E0; margin-bottom: 16px;">`;
+
+      const plainPerson = (p) => p ? `${p.displayName} <${p.emailAddress}>` : "";
+      const plainPeople = (l) => (l && l.length) ? l.map(plainPerson).join("; ") : "None";
+      const headerText =
+        `From: ${plainPerson(item.from)}\nSent: ${sentText}\nTo: ${plainPeople(item.to)}\n` +
+        `Cc: ${plainPeople(item.cc)}\nSubject: ${item.subject}\n\n`;
+
+      payload = { html: headerHtml + latest.html, text: headerText + latest.text };
+      btn.disabled = false;
+      btn.textContent = READY;
+    } catch (e) {
+      if (token !== loadToken) return;
+      btn.disabled = true;
+      btn.textContent = "Couldn't read this email";
+      subjectEl.textContent = (e && e.message) || "";
+    }
+  }
+
+  function copyNow() {
+    if (!payload) return;
+    let ok = false;
+    const onCopy = (e) => {
+      e.clipboardData.setData("text/html", payload.html);
+      e.clipboardData.setData("text/plain", payload.text);
+      e.preventDefault();
+      ok = true;
+    };
+    document.addEventListener("copy", onCopy);
+    try { document.execCommand("copy"); } finally { document.removeEventListener("copy", onCopy); }
+
+    if (ok) return flash(true);
+
+    // Fallback: async Clipboard API
+    if (navigator.clipboard && window.ClipboardItem) {
+      navigator.clipboard.write([new ClipboardItem({
+        "text/html": new Blob([payload.html], { type: "text/html" }),
+        "text/plain": new Blob([payload.text], { type: "text/plain" })
+      })]).then(() => flash(true), () => flash(false));
+    } else {
+      flash(false);
+    }
+  }
+
+  function flash(success) {
+    btn.classList.toggle("done", success);
+    btn.textContent = success ? "Copied ✓" : "Copy failed — try again";
+    setTimeout(() => { btn.classList.remove("done"); btn.textContent = payload ? READY : btn.textContent; }, 1200);
+  }
+
+  Office.onReady(() => {
+    btn.addEventListener("click", copyNow);
+    // When the pane is pinned, refresh as you move between emails
+    if (Office.context.mailbox.addHandlerAsync) {
+      Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, prepare);
+    }
+    prepare();
+  });
+})();
+</script>
+</body>
+</html>
