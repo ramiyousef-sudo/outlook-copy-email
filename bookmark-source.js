@@ -33,24 +33,66 @@
   const q = (suffix) => msg.querySelector('[id$="' + suffix + '"]') || pane.querySelector('[id$="' + suffix + '"]');
 
   // ---- Header fields
-  const subjectEl = q("_SUBJECT");
-  const subject = clean(subjectEl && (subjectEl.getAttribute("title") || subjectEl.textContent));
+  // ---- Outlook's own message record (has full email addresses), found via the page's React data
+  const getRecord = () => {
+    const fromEl = msg.querySelector('[id$="_FROM"]') || pane.querySelector('[id$="_FROM"]');
+    if (!fromEl) return null;
+    for (const el of [fromEl, ...fromEl.querySelectorAll("*")]) {
+      const fk = Object.keys(el).find((k) => k.startsWith("__reactFiber"));
+      if (!fk) continue;
+      let fib = el[fk];
+      for (let d = 0; d < 25 && fib; d++, fib = fib.return) {
+        const p = fib.memoizedProps;
+        if (p && p.message && p.message.From) return p.message;
+      }
+    }
+    return null;
+  };
+  let rec = null;
+  try { rec = getRecord(); } catch (e) {}
+  const arr = (x) => (!x ? [] : Array.isArray(x) ? x : Array.from({ length: x.length || 0 }, (_, i) => x[i]));
+  const fmtBox = (b) => {
+    if (!b) return "";
+    const name = clean(b.Name), addr = clean(b.EmailAddress);
+    if (addr && addr.includes("@")) return name && name.toLowerCase() !== addr.toLowerCase() ? name + " <" + addr + ">" : addr;
+    return name;
+  };
+
+  const subjectOf = (el) => {
+    if (!el) return "";
+    let t = clean(el.getAttribute("title") || el.textContent);
+    if (!t && el.getAttribute("aria-labelledby")) {
+      const ref = document.getElementById(el.getAttribute("aria-labelledby"));
+      if (ref) t = clean(ref.getAttribute("title") || ref.textContent);
+    }
+    return t;
+  };
+  let subject = subjectOf(q("_SUBJECT"));
+  if (!subject) {
+    const h = [...pane.querySelectorAll('[id$="_SUBJECT"], [role="heading"][title]')].find((e) => subjectOf(e));
+    subject = subjectOf(h);
+  }
   const fromEl = q("_FROM");
-  const from = clean(fromEl && fromEl.innerText);
+  let from = clean(fromEl && fromEl.innerText);
 
   const buckets = { to: [], cc: [] };
-  const toEl = q("_TO");
-  if (toEl) {
-    let cur = "to";
-    toEl.innerText.split(/\n|;/).forEach((line) => {
-      const l = clean(line);
-      if (!l) return;
-      const lab = /^(To|Cc|Bcc):?$/i.exec(l);
-      if (lab) { cur = lab[1].toLowerCase() === "cc" ? "cc" : (lab[1].toLowerCase() === "bcc" ? "bcc" : "to"); return; }
+  const readRecips = (el, fallback) => {
+    if (!el) return;
+    let cur = fallback;
+    el.innerText.split(/\n|;/).forEach((line) => {
+      let l = clean(line);
+      const lab = /^(To|Cc|Bcc):\s*/i.exec(l);
+      if (lab) {
+        const k = lab[1].toLowerCase();
+        cur = k === "cc" ? "cc" : (k === "bcc" ? "bcc" : "to");
+        l = l.slice(lab[0].length);
+      }
       if (l.length < 2 || cur === "bcc") return;
       buckets[cur].push(l);
     });
-  }
+  };
+  readRecips(q("_TO"), "to");
+  readRecips(q("_CC"), "cc");
   const list = (a) => (a.length ? a.join("; ") : "None");
 
   const dateEl = q("_DATETIME");
@@ -58,6 +100,19 @@
   const parsed = new Date(sent.replace(/^[A-Za-z]{3,}\.?,?\s+/, ""));
   if (!isNaN(parsed)) {
     sent = parsed.toLocaleString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" }).replace(" at ", " ");
+  }
+
+  if (rec) {
+    try {
+      if (rec.Subject) subject = clean(rec.Subject);
+      const f = fmtBox(rec.From && rec.From.Mailbox);
+      if (f) from = f;
+      const to = arr(rec.ToRecipients).map(fmtBox).filter(Boolean);
+      const cc = arr(rec.CcRecipients).map(fmtBox).filter(Boolean);
+      if (to.length || cc.length) { buckets.to = to; buckets.cc = cc; }
+      const d = rec.DateTimeSent ? new Date(rec.DateTimeSent) : null;
+      if (d && !isNaN(d)) sent = d.toLocaleString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" }).replace(" at ", " ");
+    } catch (e) {}
   }
 
   // ---- Body: latest message only
@@ -79,8 +134,20 @@
     while (last && last.tagName === "HR") { last.remove(); last = copy.lastElementChild; }
   }
   // Drop Outlook UI bits (e.g., "Show original message" buttons) from the copy
-  copy.querySelectorAll("button, [role='button']").forEach((e) => e.remove());
+  copy.querySelectorAll("button, [role='button'], style, script, meta, link, title").forEach((e) => e.remove());
+  const cw = document.createTreeWalker(copy, NodeFilter.SHOW_COMMENT);
+  const comments = []; let cm;
+  while ((cm = cw.nextNode())) comments.push(cm);
+  comments.forEach((c) => c.remove());
   copy.removeAttribute("id");
+
+  // Plain-text version with real line breaks (innerText needs the element on the page)
+  const holder = document.createElement("div");
+  holder.style.cssText = "position:fixed;left:-100000px;top:0;width:800px;white-space:normal;";
+  holder.appendChild(copy);
+  document.body.appendChild(holder);
+  const bodyText = (copy.innerText || copy.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+  holder.remove();
 
   const headerHtml =
     '<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt;color:#000;margin-bottom:16px;line-height:1.4;">' +
@@ -92,7 +159,7 @@
     '<hr style="border:none;border-top:1px solid #E0E0E0;margin-bottom:16px;">';
   const html = headerHtml + copy.innerHTML;
   const text = "From: " + from + "\nSent: " + sent + "\nTo: " + list(buckets.to) + "\nCc: " + list(buckets.cc) +
-    "\nSubject: " + subject + "\n\n" + (copy.innerText || copy.textContent || "").trim();
+    "\nSubject: " + subject + "\n\n" + bodyText;
 
   // ---- Copy
   let ok = false;
